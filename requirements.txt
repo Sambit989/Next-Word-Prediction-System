@@ -1,0 +1,9 @@
+streamlit
+nltk
+PyMuPDF
+beautifulsoup4
+pandas
+streamlit-lottie
+tensorflow
+numpy
+requests

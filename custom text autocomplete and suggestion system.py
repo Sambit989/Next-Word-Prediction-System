@@ -1,35 +1,51 @@
 
 import streamlit as st
+import numpy as np
 import nltk
-from nltk.util import ngrams
-from nltk.tokenize import word_tokenize
-from nltk.probability import ConditionalFreqDist
 import fitz  # PyMuPDF
+from tensorflow.keras.preprocessing.text import Tokenizer
+from tensorflow.keras.preprocessing.sequence import pad_sequences
+from tensorflow.keras.utils import to_categorical
+from tensorflow.keras.models import Sequential, load_model
+from tensorflow.keras.layers import Embedding, LSTM, Dense
+from tensorflow.keras.callbacks import Callback
 from bs4 import BeautifulSoup
 import pandas as pd
 import re
 
-try:
-    from streamlit_lottie import st_lottie
-except Exception:
-    st_lottie = None
-
+from streamlit_lottie import st_lottie
 import os
 import pickle
 import json
 import requests
 import time
 
-# Ensure required NLTK tokenizers are available (punkt and punkt_tab)
-for res, path in (('punkt', 'tokenizers/punkt'), ('punkt_tab', 'tokenizers/punkt_tab')):
-    try:
-        nltk.data.find(path)
-    except LookupError:
-        nltk.download(res)
+
+def load_lottiefile(filepath: str):
+    with open(filepath, "r") as f:
+        return json.load(f)
 
 
+def load_lottieurl(url: str):
+    r = requests.get(url)
+    if r.status_code != 200:
+        return None
+    return r.json()
+
+
+lottie_coading = load_lottieurl("https://lottie.host/4dcaaa11-51ca-437d-859a-a2a25f1db47d/3V8A4vLMNq.json")
+lottie_coading1 = load_lottieurl("https://lottie.host/c1b65e92-d5ff-48db-8050-e35348ab26fa/6IzO3r1va9.json")
+lottie_coading2 = load_lottieurl("https://lottie.host/c1b65e92-d5ff-48db-8050-e35348ab26fa/6IzO3r1va9.json")
+
+# Check if NLTK tokenizer model is downloaded
+try:
+    nltk.data.find('tokenizers/punkt')
+except LookupError:
+    nltk.download('punkt')
+
+
+# Function to load text data from a PDF file and process it as HTML
 def load_pdf_as_html_text(file_path):
-    """Load PDF and return page HTML concatenation."""
     doc = fitz.open(file_path)
     html_content = ""
     for page_num in range(doc.page_count):
@@ -38,142 +54,135 @@ def load_pdf_as_html_text(file_path):
     return html_content
 
 
+# Function to extract text from HTML content
 def extract_text_from_html(html_content):
-    """Extract paragraphs and table cell text preserving sequence."""
     soup = BeautifulSoup(html_content, 'html.parser')
+
+    # Initialize list to hold the sequence of text
     text_sequence = []
+
+    # Extract and maintain the sequence of paragraphs and tables
     for element in soup.find_all(['p', 'table']):
         if element.name == 'p':
             text = element.get_text()
-            text = re.sub(r'\s+', ' ', text)
-            text_sequence.append(text.strip())
+            text = re.sub(r'\s+', ' ', text)  # Replace multiple spaces with a single space
+            text_sequence.append(text)
         elif element.name == 'table':
             for row in element.find_all('tr'):
                 for cell in row.find_all(['td', 'th']):
+                    # Treat each cell's text as individual sentences/paragraphs
                     cell_text = cell.get_text()
-                    cell_text = re.sub(r'\s+', ' ', cell_text)
+                    cell_text = re.sub(r'\s+', ' ', cell_text)  # Replace multiple spaces with a single space
                     sentences = nltk.sent_tokenize(cell_text)
-                    text_sequence.extend([s.strip() for s in sentences if s.strip()])
+                    text_sequence.extend(sentences)
+
     return "\n".join(text_sequence)
 
 
-def create_ngram_model(text, n=3):
-    """Create ConditionalFreqDist for (n-1)-gram -> next-word frequencies."""
-    words = word_tokenize(text.lower())
-    if len(words) < n:
-        n = max(2, len(words))
-    n_grams = list(ngrams(words, n - 1))
-    next_words = words[n - 1:]
-    cfd = ConditionalFreqDist(zip(n_grams, next_words))
-    return cfd
+# Function to tokenize the text
+def tokenize_text(text):
+    tokenizer = Tokenizer()
+    tokenizer.fit_on_texts([text])
+    total_words = len(tokenizer.word_index) + 1
+    input_sequences = []
+    for line in text.split('\n'):
+        token_list = tokenizer.texts_to_sequences([line])[0]
+        for i in range(1, len(token_list)):
+            n_gram_sequence = token_list[:i + 1]
+            input_sequences.append(n_gram_sequence)
+    return input_sequences, tokenizer, total_words
 
 
-def generate_suggestions(cfd, text_seq, n=3, num_suggestions=10):
-    words = word_tokenize(text_seq.lower())
-    if len(words) < n - 1:
-        return [f"Enter more context (at least {n-1} words)."]
-    context = tuple(words[-(n - 1):])
-    dist = cfd.get(context)
-    if not dist:
-        return ["No suggestions available for the given context."]
-    # ConditionalFreqDist provides freqdist objects; get most common
-    # Convert to FreqDist-like interface if necessary
-    try:
-        common = dist.most_common(num_suggestions)
-    except Exception:
-        # dist may be FreqDist; fallback
-        common = sorted(dist.items(), key=lambda x: x[1], reverse=True)[:num_suggestions]
-    suggestions = [w for w, _ in common]  # Return just the next word suggestions
-    return suggestions
+class StreamlitProgressBar(Callback):
+    def __init__(self, total_epochs, progress_bar, status_text):
+        super().__init__()
+        self.total_epochs = total_epochs
+        self.progress_bar = progress_bar
+        self.status_text = status_text
+
+    def on_epoch_end(self, epoch, logs=None):
+        progress = (epoch + 1) / self.total_epochs
+        self.progress_bar.progress(progress)
+        self.status_text.text(f"Training: {int(progress * 100)}%")
+
+
+# Function to pad sequences and create predictors and labels
+def create_padded_sequences(input_sequences, total_words):
+    max_sequence_len = max([len(x) for x in input_sequences])
+    input_sequences = pad_sequences(input_sequences, maxlen=max_sequence_len, padding='pre')
+    predictors, label = input_sequences[:, :-1], input_sequences[:, -1]
+    label = to_categorical(label, num_classes=total_words)
+    return predictors, label, max_sequence_len
+
+
+# Function to create the LSTM model
+def create_model(predictors, label, max_sequence_len, total_words):
+    model = Sequential()
+    model.add(Embedding(total_words, 100, input_length=max_sequence_len - 1))
+    model.add(LSTM(150, return_sequences=True))
+    model.add(LSTM(100))
+    model.add(Dense(total_words, activation='softmax'))
+    model.compile(loss='categorical_crossentropy', optimizer='adam', metrics=['accuracy'])
+    return model
+
+
+# Function to predict the next words with probabilities
+def predict_next_words(model, tokenizer, text_seq, max_sequence_len, num_phrases, phrase_length=3):
+    suggestions = set()
+    while len(suggestions) < num_phrases:
+        phrase = text_seq
+        for _ in range(phrase_length):
+            token_list = tokenizer.texts_to_sequences([phrase])[0]
+            if not token_list:
+                raise ValueError("The input text contains words that are not in the vocabulary.")
+
+            token_list = pad_sequences([token_list], maxlen=max_sequence_len - 1, padding='pre')
+            predicted = model.predict(token_list, verbose=0)
+
+            # Sample from the predicted word distribution to introduce diversity
+            predicted_word_index = np.random.choice(len(predicted[0]), p=predicted[0])
+            predicted_word = tokenizer.index_word.get(predicted_word_index, "")
+
+            phrase += " " + predicted_word
+
+        suggestions.add(phrase.strip())
+
+    return list(suggestions)
 
 
 # Streamlit app
 st.title('Custom Text Autocomplete and Suggestion System')
 
-# Sidebar for configuration
-with st.sidebar:
-    st.header("Configuration")
-    n_gram_size = st.slider("N-gram Size", min_value=2, max_value=5, value=3, 
-                           help="Larger values consider more context but require more training data")
-    suggestion_count = st.slider("Number of Suggestions", min_value=1, max_value=10, value=5)
-    suggestion_delay = st.slider("Suggestion Delay (seconds)", min_value=0.0, max_value=1.0, value=0.3, step=0.1)
-    
-    # Model save/load section
-    st.subheader("Model Management")
-    model_name = st.text_input("Model Name", value="my_model")
-    
-    col1, col2 = st.columns(2)
-    with col1:
-        if st.button('Save Model'):
-            if 'language_model' in st.session_state:
-                with open(f"{model_name}.pkl", "wb") as f:
-                    pickle.dump(st.session_state.language_model, f)
-                st.success("Model saved!")
-            else:
-                st.warning("No trained model to save!")
-                
-    with col2:
-        if st.button('Load Model'):
-            try:
-                with open(f"{model_name}.pkl", "rb") as f:
-                    st.session_state.language_model = pickle.load(f)
-                st.success("Model loaded!")
-            except FileNotFoundError:
-                st.error("No saved model found!")
+st.lottie(lottie_coading, key="coading")
 
-# try showing a Lottie animation if available
-try:
-    lottie_coading = None
-    lottie_coading = requests.get("https://lottie.host/4dcaaa11-51ca-437d-859a-a2a25f1db47d/3V8A4vLMNq.json", timeout=5).json()
-except Exception:
-    lottie_coading = None
+# Upload PDF or HTML file
+uploaded_file = st.file_uploader("Choose a PDF or HTML file", type=["pdf", "html"])
 
-if st_lottie and lottie_coading:
-    try:
-        st_lottie(lottie_coading, key="coading")
-    except Exception:
-        pass
+if uploaded_file is not None:
+    if uploaded_file.type == "application/pdf":
+        # Save the uploaded PDF file temporarily
+        with open("temp.pdf", "wb") as f:
+            f.write(uploaded_file.getbuffer())
 
-# Input method selection
-input_method = st.radio("Choose input method", 
-                       ["Upload File", "Direct Text Input"],
-                       horizontal=True)
+        if st.button('Extract Text from PDF'):
+            # Load and preprocess data from the PDF file as HTML
+            html_content = load_pdf_as_html_text("temp.pdf")
+            text = extract_text_from_html(html_content)
+            st.session_state.text = text
+            st.session_state.word_count = len(text.split())
+            st.success('Text extracted successfully from PDF!')
 
-if input_method == "Upload File":
-    uploaded_file = st.file_uploader("Choose a PDF or HTML file", type=["pdf", "html"])
+    elif uploaded_file.type == "text/html":
+        # Save the uploaded HTML file temporarily
+        html_content = uploaded_file.getvalue().decode("utf-8")
+        st.session_state.html_content = html_content
 
-    if uploaded_file is not None:
-        if uploaded_file.type == "application/pdf":
-            # Save the uploaded PDF file temporarily
-            with open("temp.pdf", "wb") as f:
-                f.write(uploaded_file.getbuffer())
-
-            if st.button('Extract Text from PDF'):
-                with st.spinner('Extracting text from PDF...'):
-                    # Load and preprocess data from the PDF file as HTML
-                    html_content = load_pdf_as_html_text("temp.pdf")
-                    text = extract_text_from_html(html_content)
-                    st.session_state.text = text
-                    st.session_state.word_count = len(text.split())
-                    st.success('Text extracted successfully from PDF!')
-
-        elif uploaded_file.type == "text/html":
-            if st.button('Extract Text from HTML'):
-                with st.spinner('Extracting text from HTML...'):
-                    # Save the uploaded HTML file temporarily
-                    html_content = uploaded_file.getvalue().decode("utf-8")
-                    text = extract_text_from_html(html_content)
-                    st.session_state.text = text
-                    st.session_state.word_count = len(text.split())
-                    st.success('Text extracted successfully from HTML!')
-else:
-    # Direct text input
-    input_text = st.text_area("Enter or paste your training text here:", height=200)
-    if st.button('Use This Text'):
-        if input_text.strip():
-            st.session_state.text = input_text
-            st.session_state.word_count = len(input_text.split())
-            st.success('Text saved and ready for training!')
+        if st.button('Extract Text from HTML'):
+            # Extract text from the HTML file
+            text = extract_text_from_html(html_content)
+            st.session_state.text = text
+            st.session_state.word_count = len(text.split())
+            st.success('Text extracted successfully from HTML!')
 
 if 'text' in st.session_state:
     # Display the extracted text
@@ -185,73 +194,61 @@ if 'text' in st.session_state:
 
     if st.button('Train Model'):
         text = st.session_state.text
-        with st.spinner('Building language model...'):
-            cfd = create_ngram_model(text)
-            st.session_state.language_model = cfd
-            st.success('Language model created and stored in session state')
+        input_sequences, tokenizer, total_words = tokenize_text(text)
+        predictors, label, max_sequence_len = create_padded_sequences(input_sequences, total_words)
+
+        # Create and train the model
+        progress_bar = st.progress(0)
+        status_text = st.empty()
+        with st.spinner('Training the model...'):
+            model = create_model(predictors, label, max_sequence_len, total_words)
+            epochs = 150
+            progress_callback = StreamlitProgressBar(epochs, progress_bar, status_text)
+            model.fit(predictors, label, epochs=epochs, callbacks=[progress_callback])
+
+        # Save the model with a unique identifier
+        model_count = len([name for name in os.listdir() if name.startswith("model_") and name.endswith(".h5")])
+        model_filename = f"model_{model_count + 1}.h5"
+        model.save(model_filename)
+
+        tokenizer_filename = f"tokenizer_{model_count + 1}.pickle"
+        with open(tokenizer_filename, "wb") as handle:
+            pickle.dump(tokenizer, handle, protocol=pickle.HIGHEST_PROTOCOL)
+
+        st.success(f'Model trained successfully and saved as {model_filename}!')
+
+        # Store the model and tokenizer filenames in session state
+        st.session_state.model_filename = model_filename
+        st.session_state.tokenizer_filename = tokenizer_filename
+        st.session_state.max_sequence_len = max_sequence_len
 
 # Prediction section
-if 'language_model' in st.session_state:
-    # Create columns for input and suggestions
-    input_col, suggest_col = st.columns([2, 1])
-    
-    with input_col:
-        text_seq = st.text_input("Enter text for prediction:", key="prediction_input")
-        
-    with suggest_col:
-        st.markdown("### Suggestions")
-        suggestion_placeholder = st.empty()
-        
+if 'model_filename' in st.session_state and 'tokenizer_filename' in st.session_state:
+    text_seq = st.text_input("Enter the input text for next word prediction:")
+
     if text_seq:
         with st.spinner('Generating suggestions...'):
             try:
-                cfd = st.session_state.language_model
-                words = word_tokenize(text_seq.lower())
-                min_words = n_gram_size - 1
-                
-                if len(words) >= min_words:
-                    context = tuple(words[-min_words:])
-                    dist = cfd.get(context)
-                    
-                    if dist:
-                        # Get the total frequency for normalization
-                        total = sum(dist.values())
-                        # Get suggestions with their probabilities
-                        suggestions = sorted([(word, freq/total) 
-                                           for word, freq in dist.items()], 
-                                           key=lambda x: x[1], reverse=True)[:suggestion_count]
-                        
-                        # Create a progress bar
-                        progress_bar = st.progress(0)
-                        
-                        # Create container for suggestions
-                        with suggestion_placeholder.container():
-                            st.markdown(f"#### Top {len(suggestions)} suggestions:")
-                            
-                            # Display suggestions with progress bar
-                            for i, (word, prob) in enumerate(suggestions, 1):
-                                prob_percent = prob * 100
-                                progress_bar.progress(i / len(suggestions))
-                                time.sleep(suggestion_delay)
-                                
-                                # Create clickable suggestion
-                                if st.button(
-                                    f"{word} ({prob_percent:.1f}%)",
-                                    key=f"suggest_{i}",
-                                    help=f"Click to append '{word}'"
-                                ):
-                                    # Update input with selected suggestion
-                                    new_text = f"{text_seq} {word}".strip()
-                                    st.session_state.prediction_input = new_text
-                                    st.experimental_rerun()
-                            
-                        if suggestions:
-                            st.balloons()
-                    else:
-                        suggestion_placeholder.info("No suggestions available for this context.")
-                else:
-                    suggestion_placeholder.info(f"Please enter at least {min_words} words for better suggestions.")
+                # Load the model and tokenizer for prediction
+                model = load_model(st.session_state.model_filename)
+
+                with open(st.session_state.tokenizer_filename, "rb") as handle:
+                    tokenizer = pickle.load(handle)
+                suggestions = predict_next_words(model, tokenizer, text_seq, st.session_state.max_sequence_len, 5, phrase_length=3)
+
+                # Display suggestions
+                st.write(f"Suggestions for '{text_seq}':")
+                for phrase in suggestions:
+                    st.write(f"{phrase}")
+
+                st.balloons()
+            except ValueError as ve:
+                st.error(f"Error during prediction: {ve}")
+                st.lottie(lottie_coading1, key="coading1")
+                time.sleep(5)
             except Exception as e:
-                st.error(f"Prediction error: {e}")
+                st.error(f"Error during prediction: {e}")
+                st.lottie(lottie_coading1, key="coading1")
+                time.sleep(5)
 
 
